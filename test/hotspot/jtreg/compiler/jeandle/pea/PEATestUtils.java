@@ -30,8 +30,10 @@ import java.lang.reflect.Method;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.BitSet;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
@@ -3921,6 +3923,31 @@ public final class PEATestUtils {
                 .filter(line -> !line.isEmpty()).toList());
     }
 
+    /** Check replay of the four known int elements before their first symbolic access. */
+    public static void assertIntArrayReplayBefore(IRBlock block, String access) {
+        Pattern scalar = Pattern.compile("store atomic i32 (\\d+), ptr addrspace\\(1\\) ");
+        Pattern vector = Pattern.compile("store <(\\d+) x i32> <([^>]+)>, ptr addrspace\\(1\\) ");
+        List<Integer> values = new ArrayList<>();
+        for (String instruction : block.semanticLines()) {
+            Matcher s = scalar.matcher(instruction);
+            Matcher v = vector.matcher(instruction);
+            if (s.lookingAt()) {
+                values.add(Integer.parseInt(s.group(1)));
+            } else if (v.lookingAt()) {
+                String[] elements = v.group(2).split(", ");
+                Asserts.assertEquals(elements.length, Integer.parseInt(v.group(1)), instruction);
+                for (String element : elements) {
+                    values.add(Integer.parseInt(element.substring("i32 ".length())));
+                }
+            } else {
+                continue;
+            }
+            block.assertBefore(instruction, 0, access, 0);
+        }
+        values.sort(Integer::compare);
+        Asserts.assertEquals(values, List.of(11, 22, 33, 44), block.method + ": replayed array elements");
+    }
+
     /** Check the final widened guard for two accesses to a four-element int array. */
     public static void assertMergedIntArrayBounds(IRBody body, String consumer) {
         IRBlock guard = body.blockContaining(" = or i32", 0);
@@ -3943,14 +3970,15 @@ public final class PEATestUtils {
         body.assertOccurrenceCount("@__llvm_deoptimize", 1);
         failure.assertAbsent("store atomic");
         failure.assertAbsent("load atomic");
+        failure.assertAbsent("store <");
+        failure.assertAbsent("load <");
         failure.assertPresent("i32 -139, i32 -26");
         failure.assertPresent("\"deopt\"(i64 1, i32 26, i32 26");
-        success.assertOccurrenceCount("store atomic i32", 5);
-        for (int replay = 0; replay < 4; replay++) {
-            success.assertBefore("store atomic i32", replay, "load atomic i32", 0);
-        }
-        success.assertBefore("load atomic i32", 0, "store atomic i32", 4);
-        success.assertBefore("store atomic i32", 4, consumer, 0);
+        success.assertAbsent("@__llvm_deoptimize");
+        assertIntArrayReplayBefore(success, "load atomic i32");
+        success.assertOccurrenceCount("store atomic i32 %", 1);
+        success.assertBefore("load atomic i32", 0, "store atomic i32 %", 0);
+        success.assertBefore("store atomic i32 %", 0, consumer, 0);
     }
 
     /** One labeled LLVM basic block with occurrence-aware assertions. */
@@ -4338,6 +4366,7 @@ public final class PEATestUtils {
             "^" + LLVM_LOCAL_NAME + "\\s*=\\s*([a-z][a-z0-9.]*)\\b");
     private static final Pattern FIXED_VECTOR_OPERAND = Pattern.compile(
             "^<(\\d+) x ([^<>]+)>\\s+(.+)$");
+    private static final Pattern INSERT_INDEX = Pattern.compile("^i\\d+ (\\d+)$");
     private static final Pattern SHUFFLE_INDEX = Pattern.compile("^i32 (\\d+)$");
     private static final Pattern SHUFFLE_SPLAT = Pattern.compile(
             "^splat\\s*\\(i32 (\\d+)\\)$");
@@ -4410,6 +4439,7 @@ public final class PEATestUtils {
         assertPhiParserContracts();
         assertCrossProcessNormalizerContracts();
         assertShufflePoisonParserContracts();
+        assertInsertPoisonParserContracts();
 
         List<String> deadConstantBranch = List.of(
                 "entry:",
@@ -4607,6 +4637,30 @@ public final class PEATestUtils {
                 usedFrozenPoison, "used frozen poison", "synthetic");
     }
 
+    private static void assertInsertPoisonParserContracts() {
+        String vector = "<2 x i32> <i32 7, i32 poison>, ";
+        validateNoLivePoison(List.of("entry:",
+                "%value = insertelement " + vector + "i32 %input, i64 1",
+                "ret <2 x i32> %value"), "overwritten poison lane", "synthetic");
+        String first = "%partial = insertelement <2 x i32> poison, i32 %a, i32 0";
+        String last = "%full = insertelement <2 x i32> %partial, i32 %b, i32 1";
+        validateNoLivePoison(List.of("entry:", first, last, "ret <2 x i32> %full"),
+                "both inserted lanes initialized", "synthetic");
+        Asserts.assertTrue(rejectsLivePoison(List.of("entry:", first, last,
+                "store <2 x i32> %partial, ptr %dst", "ret <2 x i32> %full"),
+                "additional use of partial vector"), "the unfilled vector escapes");
+        for (String operands : List.of(
+                vector + "i32 %input, i32 0",
+                vector + "i32 poison, i32 1",
+                vector + "i32 %input, i32 %index",
+                vector + "i32 %input, i32 2",
+                "<2 x i32> <i32 poison, i32 poison>, i32 %input, i32 1")) {
+            Asserts.assertTrue(rejectsLivePoison(List.of("entry:",
+                    "%value = insertelement " + operands, "ret <2 x i32> %value"),
+                    "observable or unproven insert poison"), operands);
+        }
+    }
+
     private static void assertShufflePoisonParserContracts() {
         String first = "<4 x i16> %input, <4 x i16> poison, ";
         String second = "<4 x i16> poison, <4 x i16> %input, ";
@@ -4774,18 +4828,97 @@ public final class PEATestUtils {
             if (!containsPoison(reachableInstruction)) {
                 continue;
             }
-            if (isFreezeInstruction(instruction)) {
+            if (isFreezeInstruction(instruction)
+                    || hasOnlyInitializedVectorUses(lines, i, reachability)) {
                 continue;
             }
             Matcher assignment = ASSIGNED_INSTRUCTION.matcher(instruction);
             if (!assignment.find()
                     || !isPurePoisonInstruction(instruction)
-                    || isUsedInReachableInstructions(lines, assignment.group(1),
-                            i, reachability)) {
+                    || !reachableUses(lines, assignment.group(1), i, reachability).isEmpty()) {
                 throw new IllegalStateException(context + ": live poison in "
                         + method + ": " + instruction);
             }
         }
+    }
+
+    private record VectorInsert(String result, int length, String input, int index) {}
+
+    private static VectorInsert parseDefinedInsert(String line) {
+        String instruction = withoutInlineComment(line);
+        Matcher opcode = ASSIGNED_OPCODE.matcher(instruction);
+        if (!opcode.find() || !opcode.group(1).equals("insertelement")) {
+            return null;
+        }
+        Matcher assignment = ASSIGNED_INSTRUCTION.matcher(instruction);
+        if (!assignment.find()) {
+            return null;
+        }
+        try {
+            List<String> operands = splitTopLevelSegments(
+                    instruction.substring(opcode.end()).trim(), "insert operands");
+            if (operands.size() != 3 || containsPoison(operands.get(1))) {
+                return null;
+            }
+            Matcher vector = FIXED_VECTOR_OPERAND.matcher(operands.get(0));
+            Matcher index = INSERT_INDEX.matcher(operands.get(2));
+            if (!vector.matches() || !index.matches()) {
+                return null;
+            }
+            int width = Integer.parseInt(vector.group(1));
+            int lane = Integer.parseInt(index.group(1));
+            return lane < width
+                    ? new VectorInsert(assignment.group(1), width, vector.group(3), lane)
+                    : null;
+        } catch (IllegalArgumentException malformed) {
+            return null;
+        }
+    }
+
+    // Follow every use of a partially initialized vector until all poison
+    // lanes have been overwritten. Other uses remain observable to the oracle.
+    private static boolean hasOnlyInitializedVectorUses(
+            List<String> lines, int definition, StructuralReachability reachability) {
+        VectorInsert first = parseDefinedInsert(lines.get(definition));
+        if (first == null) {
+            return false;
+        }
+        BitSet poison = new BitSet();
+        if (first.input().equals("poison")) {
+            poison.set(0, first.length());
+        } else if (first.input().startsWith("<") && first.input().endsWith(">")) {
+            List<String> lanes = splitTopLevelSegments(
+                    first.input().substring(1, first.input().length() - 1), "insert input vector");
+            if (lanes.size() != first.length()) {
+                return false;
+            }
+            for (int i = 0; i < lanes.size(); i++) {
+                poison.set(i, containsPoison(lanes.get(i)));
+            }
+        } else {
+            return false;
+        }
+
+        record Partial(int line, VectorInsert insert, BitSet poison) {}
+        ArrayDeque<Partial> pending = new ArrayDeque<>();
+        pending.add(new Partial(definition, first, poison));
+        while (!pending.isEmpty()) {
+            Partial partial = pending.removeFirst();
+            partial.poison().clear(partial.insert().index());
+            if (partial.poison().isEmpty()) {
+                continue;
+            }
+            for (int use : reachableUses(lines, partial.insert().result(), partial.line(),
+                                         reachability)) {
+                VectorInsert next = parseDefinedInsert(lines.get(use));
+                if (next == null || next.length() != first.length()
+                        || !next.input().equals(partial.insert().result())) {
+                    return false;
+                }
+                pending.add(new Partial(use, next, (BitSet) partial.poison().clone()));
+            }
+        }
+        return true;
     }
 
     // A fixed shuffle depends only on the input lanes named by its constant mask.
@@ -5098,9 +5231,10 @@ public final class PEATestUtils {
         return opcode.find() && opcode.group(1).equals("freeze");
     }
 
-    private static boolean isUsedInReachableInstructions(
+    private static List<Integer> reachableUses(
             List<String> lines, String value, int definition,
             StructuralReachability reachability) {
+        List<Integer> uses = new ArrayList<>();
         Pattern exactLocalUse = Pattern.compile(
                 "(?<![-A-Za-z$._0-9])" + Pattern.quote(value)
                         + "(?![-A-Za-z$._0-9])");
@@ -5113,15 +5247,15 @@ public final class PEATestUtils {
             if (i == definition) {
                 Matcher assignment = ASSIGNED_INSTRUCTION.matcher(instruction);
                 if (!assignment.find()) {
-                    return true;
+                    throw new IllegalArgumentException("Expected an SSA definition: " + instruction);
                 }
                 instruction = instruction.substring(assignment.end());
             }
             if (exactLocalUse.matcher(instruction).find()) {
-                return true;
+                uses.add(i);
             }
         }
-        return false;
+        return uses;
     }
 
     private static String withoutInlineComment(String line) {

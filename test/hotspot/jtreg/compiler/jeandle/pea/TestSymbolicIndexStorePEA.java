@@ -100,7 +100,7 @@ public class TestSymbolicIndexStorePEA {
             consumer.assertBefore("store atomic", replay, "store atomic", 4);
         }
         assertNoAllocationAtConsumer(consumer);
-        assertNormalPathHasNoDeopt(run, target, consumer, "store atomic", 0);
+        assertNormalReplayPath(finalIR, consumer, "store atomic i32 %");
     }
 
     private static void assertSymbolicLoad(PEATestUtils.RunResult run, Method target)
@@ -117,7 +117,7 @@ public class TestSymbolicIndexStorePEA {
             consumer.assertBefore("store atomic", replay, "load atomic", 0);
         }
         assertNoAllocationAtConsumer(consumer);
-        assertNormalPathHasNoDeopt(run, target, consumer, "store atomic", 0);
+        assertNormalReplayPath(finalIR, consumer, "load atomic i32");
     }
 
     private static void assertLoadThenStore(PEATestUtils.RunResult run, Method target)
@@ -136,7 +136,7 @@ public class TestSymbolicIndexStorePEA {
         }
         firstConsumer.assertBefore("load atomic", 0, "store atomic", 4);
         assertNoAllocationAtConsumer(firstConsumer);
-        assertNormalPathHasNoDeopt(run, target, firstConsumer, "store atomic", 0);
+        assertNormalReplayPath(finalIR, firstConsumer, "load atomic i32");
     }
 
     private static void assertTwoIndexes(PEATestUtils.RunResult run, Method target)
@@ -172,8 +172,6 @@ public class TestSymbolicIndexStorePEA {
         assertNoAllocationAtConsumer(storeConsumer);
         loadConsumer.assertAbsent(DEOPTIMIZE);
         storeConsumer.assertAbsent(DEOPTIMIZE);
-        finalIR.blockContaining("store atomic", 0).assertAbsent(LOWERED_DEOPTIMIZE);
-        finalIR.blockContaining("store atomic", 4).assertAbsent(LOWERED_DEOPTIMIZE);
         after.assertBefore("load atomic", 0, BOUNDS_COMPARE, 1);
         after.assertBefore(BOUNDS_COMPARE, 1, "store atomic", 4);
     }
@@ -748,6 +746,8 @@ public class TestSymbolicIndexStorePEA {
             fallback.assertOccurrenceCount(LOWERED_DEOPTIMIZE, 1);
             fallback.assertAbsent("store atomic");
             fallback.assertAbsent("load atomic");
+            fallback.assertAbsent("store <");
+            fallback.assertAbsent("load <");
             assertConditionalTargets(
                     finalIR, bounds, successes.get(occurrence), fallback);
             finalIR.assertBefore(
@@ -794,14 +794,12 @@ public class TestSymbolicIndexStorePEA {
                 target + ": bounds fallback preserves exact pre-access elements");
     }
 
-    private static void assertNormalPathHasNoDeopt(
-            PEATestUtils.RunResult run, Method target,
-            PEATestUtils.IRBlock afterConsumer,
-            String finalConsumerNeedle, int finalConsumerOccurrence) throws Exception {
+    private static void assertNormalReplayPath(PEATestUtils.IRBody finalIR,
+            PEATestUtils.IRBlock afterConsumer, String access) {
         afterConsumer.assertAbsent(DEOPTIMIZE);
-        run.finalIR(target)
-                .blockContaining(finalConsumerNeedle, finalConsumerOccurrence)
-                .assertAbsent(LOWERED_DEOPTIMIZE);
+        PEATestUtils.IRBlock success = finalIR.blockContaining("_checksumValues", 0);
+        success.assertAbsent(LOWERED_DEOPTIMIZE);
+        PEATestUtils.assertIntArrayReplayBefore(success, access);
     }
 
     private static void assertNoAllocationAtConsumer(PEATestUtils.IRBlock consumer) {

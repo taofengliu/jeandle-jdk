@@ -252,9 +252,7 @@ public class TestPEAComplexPredecessorMerge {
             round.after().assertAbsent("poison");
             assertCompletePhis(round.after(), target);
         }
-        PEATestUtils.IRBody finalIR = run.finalIR(target);
-        finalIR.assertAbsent("poison");
-        assertCompletePhis(finalIR, target);
+        PEATestUtils.assertStructuralSoundness(run.finalIR(target), target.toString());
     }
 
     private static void assertCompletePhis(PEATestUtils.IRBody body, Method target) {

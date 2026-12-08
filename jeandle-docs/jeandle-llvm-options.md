@@ -7,6 +7,7 @@ These options are available in the `opt` tool when Jeandle-LLVM is built.
 | ```--jeandle``` | Run the Jeandle pass pipeline. |
 | ```--jeandle-vm-callback-log=<filename>``` | Load a VM callback log file and register replay callbacks. This allows Jeandle passes that depend on VM callbacks to run without the JVM. Entries are consumed sequentially during replay. |
 | ```--jeandle-inline-callee-ir=<filename>``` | Supply callee LLVM IR for Jeandle VM callback replay. Used with `--jeandle-vm-callback-log` to restore callee definitions when replay executes a successful `GetInlineCalleeIR` callback. If omitted, the path is derived from the callback log as described below. |
+| `--vectorize-atomic-unordered` | Allow vectorizers to widen non-volatile unordered atomic loads and stores into ordinary vector memory operations. Enabled by default. Use `-XX:JeandleLLVMOptions=-vectorize-atomic-unordered=false` to disable it in the VM. |
 
 ## Usage Examples
 

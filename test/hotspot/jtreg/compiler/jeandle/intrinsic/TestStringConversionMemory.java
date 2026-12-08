@@ -30,6 +30,9 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
+import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 import jdk.test.lib.process.ProcessTools;
 
@@ -92,14 +95,28 @@ public class TestStringConversionMemory {
                 require(begin >= 0 && end > begin, "missing compiled method body: " + file);
                 String body = ir.substring(begin, end);
                 if (!Arrays.stream(routines).allMatch(name -> body.contains("@" + name + "("))) continue;
-                require(body.lines().noneMatch(line -> line.contains("addrspace(1)")
-                        && (line.contains("load <") || line.contains("store <"))),
-                        "shared array conversion exposed ordinary vector memory: " + file);
+                checkVectorMemory(body, file);
                 require(!body.contains("@llvm.memcpy."), "shared array copy exposed ordinary memcpy: " + file);
                 found = true;
             }
         }
         require(found, "missing opaque conversion leaf calls in " + method + "; IR: " + dump);
+    }
+
+    private static void checkVectorMemory(String body, Path file) {
+        // TLAB allocation can initialize the klass and the following four bytes
+        // together. The shared char[] payload is accessed by the leaf stubs.
+        Set<String> headers = Pattern.compile(
+                "(?m)^ +(%[-\\w.$]+) = getelementptr (?:inbounds (?:nuw )?)?i8, "
+                + "ptr addrspace\\(1\\) %tlab_old_top[.\\w]*, i64 8$")
+                .matcher(body).results().map(m -> m.group(1)).collect(Collectors.toSet());
+        Pattern headerStore = Pattern.compile("store <2 x i32> .*, ptr addrspace\\(1\\) (%[-\\w.$]+),");
+        body.lines().filter(line -> line.contains("addrspace(1)")
+                && (line.contains("load <") || line.contains("store <"))).forEach(line -> {
+            var store = headerStore.matcher(line);
+            require(store.find() && headers.contains(store.group(1)),
+                    "shared array conversion exposed ordinary vector memory in " + file + ": " + line);
+        });
     }
 
     private static void exercise() throws Exception {

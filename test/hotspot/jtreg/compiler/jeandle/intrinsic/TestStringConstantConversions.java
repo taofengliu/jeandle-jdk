@@ -34,6 +34,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.HashSet;
 import java.util.List;
 import java.util.regex.Pattern;
 
@@ -94,13 +95,31 @@ public class TestStringConstantConversions {
                         String routine = operation.startsWith("compress") ? "string_compress_stub" : "string_inflate_stub";
                         boolean nativeCall = Pattern.compile("call[^\\n]*@" + routine + "\\(").matcher(ir).find();
                         require(nativeCall == (count > 8), "Unexpected conversion path " + method + ": " + file);
-                        require(!ir.contains("load <") && !ir.contains("store <"),
-                                "Shared conversion exposed ordinary vector memory " + method);
+                        checkVectorMemory(ir, operation, count);
                     }
                 }
             }
         }
         System.out.println("Constant conversion IR: " + dumps);
+    }
+
+    private static void checkVectorMemory(String ir, String operation, int count) {
+        // Byte-backed inflate may write the two bytes of one UTF-16 unit together.
+        // Each input load and each char[] element access must keep its original width.
+        Pattern pair = Pattern.compile("store <2 x i8> %[-\\w.$]+, ptr addrspace\\(1\\) "
+                + "(%string\\.cell\\d*), align 1");
+        var destinations = new HashSet<String>();
+        for (String line : ir.lines().filter(l -> l.contains("load <") || l.contains("store <")).toList()) {
+            var store = pair.matcher(line.strip());
+            require(operation.equals("inflateB") && count <= 8 && store.matches()
+                    && destinations.add(store.group(1)) && destinations.size() <= count,
+                    "Unexpected vector memory in " + operation + count + ": " + line);
+            // The second argument is the destination byte[]. Each pair starts at an even offset.
+            require(Pattern.compile("(?m)^ +" + Pattern.quote(store.group(1))
+                    + " = getelementptr (?:inbounds (?:nuw )?)?i8, ptr addrspace\\(1\\) %1, i64 \\d*[02468]$")
+                    .matcher(ir).find(),
+                    "Unaligned UTF-16 destination in " + operation + count + ": " + line);
+        }
     }
 
     private static void exercise() throws Exception {

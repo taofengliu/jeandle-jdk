@@ -24,6 +24,7 @@ package compiler.jeandle.intrinsic;
 
 import java.nio.ByteOrder;
 import java.util.Arrays;
+import java.util.regex.Pattern;
 
 import jdk.internal.misc.Unsafe;
 import jdk.internal.util.ArraysSupport;
@@ -689,8 +690,12 @@ public class TestVectorizedHashCode {
         for (String method : new String[]{"hashShortConst8", "hashCharConst8", "hashUtf16Const8"}) {
             for (java.nio.file.Path dump : requireDumps(dumpsA, method)) {
                 String text = dumpText(dump);
-                if (!text.contains("mul <4 x i32>") || text.contains("load <8 x i16>")) {
-                    throw new AssertionError("short word hash must use narrow vector reads: " + dump);
+                // The two four-word loads can be combined when their addresses are consecutive.
+                int words = Pattern.compile("load <(\\d+) x i16>, ptr addrspace\\(1\\)")
+                        .matcher(text).results().mapToInt(m -> Integer.parseInt(m.group(1))).sum();
+                if (words != 8 || !text.contains("mul <4 x i32>") || text.contains("mul <8 x i32>")) {
+                    throw new AssertionError("eight-word hash must read eight words and use four-lane arithmetic: "
+                            + dump);
                 }
             }
         }
@@ -743,8 +748,10 @@ public class TestVectorizedHashCode {
         requireDumps(dumpsA, "hashDynamicType");
         for (java.nio.file.Path dump : requireDumps(dumpsA, "hashFreshDynamicRange")) {
             String text = dumpText(dump);
-            if (!text.contains("%pea.matslot") || !text.contains("store atomic i8")
-                    || !text.contains("observeMaterialized")) {
+            int bytes = Pattern.compile("store (?:atomic i8|<(\\d+) x i8>) [^\\n]+, ptr addrspace\\(1\\) "
+                            + "%pea\\.matslot\\d*[, ]")
+                    .matcher(text).results().mapToInt(m -> m.group(1) == null ? 1 : Integer.parseInt(m.group(1))).sum();
+            if (bytes != 8 || !text.contains("observeMaterialized")) {
                 throw new AssertionError("fixed-array dynamic range has no materialization/replay: " + dump);
             }
         }

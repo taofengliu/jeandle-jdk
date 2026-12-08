@@ -20,7 +20,7 @@
 
 /*
  * @test
- * @summary Structural IR oracle distinguishes selected and unselected shuffle poison
+ * @summary Structural IR oracle distinguishes observable and unused vector poison
  * @library /test/lib /
  * @run main compiler.jeandle.pea.TestPEAStructuralParserContracts
  */

@@ -170,18 +170,19 @@ public class FileCheck {
 
     // Check whether the pattern is in the file.
     public void checkPattern(String content) {
-        boolean found = false;
-        content = content.trim();
-        Pattern pattern = Pattern.compile(content);
+        matchPattern(content);
+    }
+
+    // Advance to the next match and expose its capture groups.
+    public Matcher matchPattern(String content) {
+        Pattern pattern = Pattern.compile(content.trim());
         while (this.lineIndex < lines.size()) {
-            if (pattern.matcher(lines.get(this.lineIndex)).find()) {
-                found = true;
-                this.lineIndex++;
-                break;
+            Matcher matcher = pattern.matcher(lines.get(this.lineIndex++));
+            if (matcher.find()) {
+                return matcher;
             }
-            this.lineIndex++;
         }
-        Asserts.assertTrue(found, "File check: " + content);
+        throw new RuntimeException("File check: " + content);
     }
 
     // Search the whole file without changing the ordered-check cursor.

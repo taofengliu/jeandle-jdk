@@ -257,6 +257,8 @@ public class TestUnsafeUnalignedGetPut {
             // boundary, so a legal whole-value load must still keep every
             // size/2-byte component intact.
             long address = base + Math.floorMod(-base - size / 2, 64L);
+            // The reader may run before the writer performs its first store.
+            U.setMemory(address, size, (byte) 0);
             AtomicBoolean running = new AtomicBoolean(true);
             AtomicLong violations = new AtomicLong();
             AtomicLong reads = new AtomicLong();
